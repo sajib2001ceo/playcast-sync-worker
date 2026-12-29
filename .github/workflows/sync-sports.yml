@@ -1,0 +1,190 @@
+name: Playcast Verified Sports Sync
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: playcast-sports-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Fetch Verified Sports Feeds & Push to Playcast Live
+        env:
+          SYNC_URL: ${{ secrets.PLAYCAST_SYNC_URL }}
+          SYNC_TOKEN: ${{ secrets.PLAYCAST_SYNC_TOKEN }}
+        run: |
+          python3 - << 'PY'
+          import datetime
+          import json
+          import os
+          import sys
+          import urllib.request
+
+          LEAGUES = [
+              ("nfl", "football", "football/nfl"),
+              ("premier-league", "soccer", "soccer/eng.1"),
+              ("champions-league", "soccer", "soccer/uefa.champions"),
+              ("ufc", "mma", "mma/ufc"),
+              ("nba", "basketball", "basketball/nba"),
+              ("la-liga", "soccer", "soccer/esp.1"),
+          ]
+
+          HEADERS = {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+              "Accept": "application/json",
+          }
+
+          def fetch_json(url):
+              req = urllib.request.Request(url, headers=HEADERS)
+              try:
+                  with urllib.request.urlopen(req, timeout=12) as resp:
+                      if 200 <= resp.status < 300:
+                          return json.loads(resp.read().decode("utf-8"))
+              except Exception as ex:
+                  print(f"WARN fetch failed {url}: {ex}", file=sys.stderr)
+              return None
+
+          def map_status(st):
+              t = st.get("type") or {}
+              state = str(t.get("state") or "pre").lower()
+              name = str(t.get("name") or "").upper()
+              short = str(t.get("shortDetail") or "").strip()
+              clock = str(st.get("displayClock") or "").strip()
+              if "POSTPONED" in name:
+                  return "postponed", "Postponed"
+              if "CANCEL" in name:
+                  return "cancelled", "Cancelled"
+              if "HALFTIME" in name:
+                  return "halftime", "HT"
+              if state == "in":
+                  return "live", (short or clock or "LIVE")
+              if state == "post" or t.get("completed"):
+                  return "finished", "FT"
+              return "scheduled", None
+
+          now_utc = datetime.datetime.now(datetime.timezone.utc)
+          days = [(now_utc + datetime.timedelta(days=d)).strftime("%Y%m%d") for d in (-1, 0, 1, 2)]
+
+          collected = {}
+
+          for l_slug, sport, espn_path in LEAGUES:
+              urls = [f"https://site.api.espn.com/apis/site/v2/sports/{espn_path}/scoreboard"]
+              urls += [f"https://site.api.espn.com/apis/site/v2/sports/{espn_path}/scoreboard?dates={d}" for d in days]
+
+              league_count = 0
+              for u in urls:
+                  data = fetch_json(u)
+                  if not data or not isinstance(data.get("events"), list):
+                      continue
+
+                  for ev in data["events"]:
+                      ev_id = str(ev.get("id") or "").strip()
+                      if not ev_id:
+                          continue
+                      ext_id = f"{l_slug}_{ev_id}"
+                      if ext_id in collected:
+                          continue
+
+                      comps = ev.get("competitions") or []
+                      if not comps:
+                          continue
+                      comp = comps[-1] if sport == "mma" else comps[0]
+                      competitors = comp.get("competitors") or []
+                      if len(competitors) < 2:
+                          continue
+
+                      home = next((c for c in competitors if c.get("homeAway") == "home"), competitors[0])
+                      away = next((c for c in competitors if c.get("homeAway") == "away"), competitors[1])
+
+                      h_name = ((home.get("team") or {}).get("displayName") or (home.get("athlete") or {}).get("displayName") or "").strip()
+                      a_name = ((away.get("team") or {}).get("displayName") or (away.get("athlete") or {}).get("displayName") or "").strip()
+                      if not h_name or not a_name:
+                          continue
+
+                      h_logo = ((home.get("team") or {}).get("logo") or ((home.get("athlete") or {}).get("flag") or {}).get("href") or "")
+                      a_logo = ((away.get("team") or {}).get("logo") or ((away.get("athlete") or {}).get("flag") or {}).get("href") or "")
+
+                      dt_iso = str(comp.get("date") or ev.get("date") or "").strip()
+                      if not dt_iso:
+                          continue
+
+                      status, clock = map_status(comp.get("status") or ev.get("status") or {})
+                      h_score = None if status == "scheduled" else home.get("score")
+                      a_score = None if status == "scheduled" else away.get("score")
+
+                      v_obj = comp.get("venue") or {}
+                      v_name = str(v_obj.get("fullName") or "").strip()
+                      v_city = str((v_obj.get("address") or {}).get("city") or "").strip()
+                      venue = f"{v_name}, {v_city}" if (v_name and v_city) else (v_name or None)
+
+                      bcasts = []
+                      for b in (comp.get("broadcasts") or []):
+                          for n in (b.get("names") or []):
+                              if str(n).strip():
+                                  bcasts.append(str(n).strip())
+                      for gb in (comp.get("geoBroadcasts") or []):
+                          sn = str((gb.get("media") or {}).get("shortName") or "").strip()
+                          if sn:
+                              bcasts.append(sn)
+
+                      headline = ""
+                      if isinstance(comp.get("headlines"), list) and comp["headlines"]:
+                          headline = str(comp["headlines"][0].get("description") or "").strip()
+                      if not headline:
+                          headline = str(ev.get("name") or "").strip()
+
+                      last_play = str(((comp.get("situation") or {}).get("lastPlay") or {}).get("text") or "").strip()
+                      h_rec = str((home.get("records") or [{}])[0].get("summary") or "")
+                      a_rec = str((away.get("records") or [{}])[0].get("summary") or "")
+
+                      collected[ext_id] = {
+                          "external_id": ext_id,
+                          "league_slug": l_slug,
+                          "home_team": h_name,
+                          "away_team": a_name,
+                          "home_logo": h_logo,
+                          "away_logo": a_logo,
+                          "home_score": h_score,
+                          "away_score": a_score,
+                          "venue": venue,
+                          "kickoff_utc": dt_iso,
+                          "status": status,
+                          "clock_display": clock,
+                          "broadcasts": list(dict.fromkeys(bcasts)),
+                          "is_featured": league_count < 2,
+                          "stats": {
+                              "home_record": h_rec,
+                              "away_record": a_rec,
+                              "headline": headline,
+                              "last_play": last_play,
+                          },
+                      }
+                      league_count += 1
+                      if league_count >= 14:
+                          break
+
+          payload = json.dumps({"matches": list(collected.values())}).encode("utf-8")
+          print(f"Collected {len(collected)} verified matches from ESPN.")
+
+          push_req = urllib.request.Request(
+              os.environ["SYNC_URL"],
+              data=payload,
+              method="POST",
+              headers={
+                  "Content-Type": "application/json",
+                  "X-Playcast-Token": os.environ["SYNC_TOKEN"],
+                  "User-Agent": "PlaycastSyncWorker/2.0",
+              },
+          )
+          with urllib.request.urlopen(push_req, timeout=60) as resp:
+              body = resp.read().decode("utf-8")
+              print(f"Playcast HTTP {resp.status}: {body}")
+              if resp.status < 200 or resp.status >= 300:
+                  sys.exit(1)
+          PY
