@@ -72,7 +72,8 @@ jobs:
 
           def collect_matches(full_schedule=True, only_slugs=None):
               now_utc = datetime.datetime.now(datetime.timezone.utc)
-              days = [(now_utc + datetime.timedelta(days=d)).strftime("%Y%m%d") for d in (-1, 0, 1, 2)]
+              day_offsets = (-2, -1, 0, 1, 2) if full_schedule else (-1, 0)
+              days = [(now_utc + datetime.timedelta(days=d)).strftime("%Y%m%d") for d in day_offsets]
               collected = {}
               live_leagues = set()
 
@@ -81,10 +82,11 @@ jobs:
                       continue
 
                   urls = [f"https://site.api.espn.com/apis/site/v2/sports/{espn_path}/scoreboard"]
-                  if full_schedule:
-                      urls += [f"https://site.api.espn.com/apis/site/v2/sports/{espn_path}/scoreboard?dates={d}" for d in days]
+                  urls += [f"https://site.api.espn.com/apis/site/v2/sports/{espn_path}/scoreboard?dates={d}" for d in days]
 
-                  league_count = 0
+                  scheduled_count = 0
+                  featured_count = 0
+
                   for u in urls:
                       data = fetch_json(u)
                       if not data or not isinstance(data.get("events"), list):
@@ -122,7 +124,13 @@ jobs:
                               continue
 
                           status, clock = map_status(comp.get("status") or ev.get("status") or {})
-                          if status in ("live", "halftime"):
+
+                          # Never drop live, halftime, or recently finished matches; cap only future scheduled fixtures
+                          if status == "scheduled":
+                              if scheduled_count >= 18:
+                                  continue
+                              scheduled_count += 1
+                          elif status in ("live", "halftime"):
                               live_leagues.add(l_slug)
 
                           h_score = None if status == "scheduled" else home.get("score")
@@ -167,7 +175,7 @@ jobs:
                               "status": status,
                               "clock_display": clock,
                               "broadcasts": list(dict.fromkeys(bcasts)),
-                              "is_featured": league_count < 2,
+                              "is_featured": featured_count < 2,
                               "stats": {
                                   "home_record": h_rec,
                                   "away_record": a_rec,
@@ -175,9 +183,7 @@ jobs:
                                   "last_play": last_play,
                               },
                           }
-                          league_count += 1
-                          if league_count >= 14:
-                              break
+                          featured_count += 1
 
               return list(collected.values()), live_leagues
 
@@ -190,7 +196,7 @@ jobs:
                   headers={
                       "Content-Type": "application/json",
                       "X-Playcast-Token": os.environ["SYNC_TOKEN"],
-                      "User-Agent": "PlaycastSyncWorker/2.0",
+                      "User-Agent": "PlaycastSyncWorker/2.1",
                   },
               )
               with urllib.request.urlopen(req, timeout=60) as resp:
@@ -199,18 +205,18 @@ jobs:
                   if resp.status < 200 or resp.status >= 300:
                       sys.exit(1)
 
-          # Cycle 1: Full schedule + live scores
+          # Cycle 1: Full schedule (-2..+2 days) + live/finished scores
           matches, live_leagues = collect_matches(full_schedule=True)
           print(f"[Cycle 1] Collected {len(matches)} matches | Live leagues: {sorted(live_leagues)}")
           push_matches(matches)
 
-          # Cycles 2..6: Fast-poll every 45s ONLY while matches are live
+          # Cycles 2..6: Fast-poll every 45s while matches are live (includes yesterday + today so midnight games never drop)
           for cycle in range(2, 7):
               if not live_leagues:
                   break
               time.sleep(45)
               live_matches, next_live = collect_matches(full_schedule=False, only_slugs=live_leagues)
-              print(f"[Cycle {cycle}] Fast-polled {len(live_matches)} live-league matches")
+              print(f"[Cycle {cycle}] Fast-polled {len(live_matches)} matches | Still live: {sorted(next_live)}")
               if live_matches:
                   push_matches(live_matches)
               live_leagues = next_live
