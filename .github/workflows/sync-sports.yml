@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - name: Real-Time Sports Feed Sync (45s Live Fast-Poll + Auto-Retry)
+      - name: Real-Time Sports Feed Sync (20s Fast-Poll + Rate-Limit Safe)
         env:
           SYNC_URL: ${{ secrets.PLAYCAST_SYNC_URL }}
           SYNC_TOKEN: ${{ secrets.PLAYCAST_SYNC_TOKEN }}
@@ -77,8 +77,7 @@ jobs:
 
           def collect_matches(full_schedule=True, only_slugs=None):
               now_utc = datetime.datetime.now(datetime.timezone.utc)
-              day_offsets = (-2, -1, 0, 1, 2) if full_schedule else (-1, 0)
-              days = [(now_utc + datetime.timedelta(days=d)).strftime("%Y%m%d") for d in day_offsets]
+              days = [(now_utc + datetime.timedelta(days=d)).strftime("%Y%m%d") for d in (-2, -1, 0, 1, 2)]
               collected = {}
               live_leagues = set()
 
@@ -86,8 +85,10 @@ jobs:
                   if only_slugs is not None and l_slug not in only_slugs:
                       continue
 
+                  # Fast-poll uses only 1 main scoreboard URL per live league to stay rate-limit safe
                   urls = [f"https://site.api.espn.com/apis/site/v2/sports/{espn_path}/scoreboard"]
-                  urls += [f"https://site.api.espn.com/apis/site/v2/sports/{espn_path}/scoreboard?dates={d}" for d in days]
+                  if full_schedule:
+                      urls += [f"https://site.api.espn.com/apis/site/v2/sports/{espn_path}/scoreboard?dates={d}" for d in days]
 
                   scheduled_count = 0
                   featured_count = 0
@@ -202,7 +203,7 @@ jobs:
                       headers={
                           "Content-Type": "application/json",
                           "X-Playcast-Token": os.environ["SYNC_TOKEN"],
-                          "User-Agent": "PlaycastSyncWorker/2.2",
+                          "User-Agent": "PlaycastSyncWorker/2.3",
                       },
                   )
                   try:
@@ -231,11 +232,11 @@ jobs:
           print(f"[Cycle 1] Collected {len(matches)} matches | Live leagues: {sorted(live_leagues)}")
           push_matches(matches, fatal=True)
 
-          # Cycles 2..6: Fast-poll every 45s while matches are live (resilient against transient 503)
-          for cycle in range(2, 7):
+          # Cycles 2..11: Fast-poll every 20s (~3.5-4 min coverage, 1 URL per live league)
+          for cycle in range(2, 12):
               if not live_leagues:
                   break
-              time.sleep(45)
+              time.sleep(20)
               live_matches, next_live = collect_matches(full_schedule=False, only_slugs=live_leagues)
               print(f"[Cycle {cycle}] Fast-polled {len(live_matches)} matches | Still live: {sorted(next_live)}")
               if live_matches:
